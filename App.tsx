@@ -78,7 +78,8 @@ function App() {
     return <PreviewPage />;
   }
 
-  if (route === '/analytics') {
+  // endsWith: the app can be served under a sub-path (e.g. /openbento/analytics)
+  if (route.endsWith('/analytics')) {
     return <AnalyticsPage />;
   }
 

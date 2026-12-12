@@ -1529,7 +1529,7 @@ const Builder: React.FC<BuilderProps> = ({ onBack }) => {
 
               {(import.meta.env.DEV || profile?.analytics?.enabled) && (
                 <a
-                  href="/analytics"
+                  href={new URL('analytics', document.baseURI).toString()}
                   aria-label="View analytics dashboard"
                   className="bg-white px-3.5 py-2 rounded-lg shadow-sm border border-gray-200 text-xs font-semibold text-gray-700 hover:bg-gray-50 transition-colors flex items-center gap-2 focus:outline-none focus:ring-2 focus:ring-blue-500"
                   title="View analytics dashboard"

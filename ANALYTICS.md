@@ -56,9 +56,15 @@ When you export, the generated page will automatically send `page_view` and `cli
 
 ## 4) View analytics (admin)
 
-In the builder, open **Analytics** and paste your `OPENBENTO_ANALYTICS_ADMIN_TOKEN`.
+In the builder, click **Analytics** in the top bar (it opens `/analytics`) and paste your `OPENBENTO_ANALYTICS_ADMIN_TOKEN`.
 
-The dashboard calls:
+The token is kept in the browser session only, and the dashboard calls:
 
-`{SUPABASE_URL}/functions/v1/openbento-analytics-admin?siteId=...`
+`{SUPABASE_URL}/functions/v1/openbento-analytics-admin?siteId=...&days=...&includeEvents=1`
+
+with the `x-openbento-admin-token` header. This works in any build (dev server, Docker, static hosting), because the token is verified by the Edge Function.
+
+> The **database password** field only appears with `npm run dev`: the Vite dev server queries Postgres directly. It is not needed otherwise, and it is not available in a production build.
+
+Redeploy `openbento-analytics-admin` after pulling this change: `includeEvents=1` is what returns the raw events the dashboard renders. Without it the endpoint still answers with the aggregates only.
 

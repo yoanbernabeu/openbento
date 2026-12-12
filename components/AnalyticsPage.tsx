@@ -43,11 +43,39 @@ type AnalyticsEvent = {
   timezone: string | null;
 };
 
+// Absolute URL that keeps working when the app is served under a sub-path.
+const appHref = (path: string) => new URL(path, document.baseURI).toString();
+
+// The builder already stores the bento id and the Supabase URL in localStorage.
+// Reading them here lets the dashboard run without the Vite dev server.
+const readSavedAnalyticsTarget = (): { projectUrl: string; siteId: string } => {
+  try {
+    const raw = localStorage.getItem('openbento_bentos');
+    const list = raw ? JSON.parse(raw) : [];
+    const activeId = localStorage.getItem('openbento_active_bento');
+    const bentos = Array.isArray(list) ? list : [];
+    const bento = bentos.find((b: { id?: string }) => b?.id === activeId) || bentos[0] || null;
+    return {
+      projectUrl: (bento?.data?.profile?.analytics?.supabaseUrl || '').trim(),
+      siteId: bento?.id || '',
+    };
+  } catch {
+    return { projectUrl: '', siteId: '' };
+  }
+};
+
 const AnalyticsPage: React.FC = () => {
   const [events, setEvents] = useState<AnalyticsEvent[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [days, setDays] = useState(7);
+  const [adminToken, setAdminToken] = useState(() => {
+    if (typeof window !== 'undefined') {
+      return sessionStorage.getItem('openbento_analytics_admin_token') || '';
+    }
+    return '';
+  });
+  const [siteId, setSiteId] = useState('');
   const [dbPassword, setDbPassword] = useState(() => {
     // Load from sessionStorage if available
     if (typeof window !== 'undefined') {
@@ -66,18 +94,35 @@ const AnalyticsPage: React.FC = () => {
     }
   }, [dbPassword]);
 
-  // Load config on mount and auto-fetch if password is saved
+  // Same for the admin token (the documented way to read analytics)
   useEffect(() => {
+    if (adminToken) {
+      sessionStorage.setItem('openbento_analytics_admin_token', adminToken);
+    }
+  }, [adminToken]);
+
+  // Load config on mount and auto-fetch if credentials are saved
+  useEffect(() => {
+    const savedTarget = readSavedAnalyticsTarget();
+    if (savedTarget.projectUrl) setProjectUrl(savedTarget.projectUrl);
+    if (savedTarget.siteId) setSiteId(savedTarget.siteId);
+
+    const savedPassword = sessionStorage.getItem('openbento_db_password');
+    if (savedPassword) setDbPassword(savedPassword);
+
+    // The Vite dev server exposes the project URL through a middleware; a built
+    // app (Docker, static hosting) has no such endpoint, and the saved bento is
+    // then the only source for the URL.
+    if (!import.meta.env.DEV) {
+      setInitialLoading(false);
+      return;
+    }
+
     fetch('/__openbento/config')
       .then((r) => r.json())
       .then((data) => {
         if (data.ok && data.config?.projectUrl) {
-          setProjectUrl(data.config.projectUrl);
-          // If we have both URL and saved password, auto-fetch
-          const savedPassword = sessionStorage.getItem('openbento_db_password');
-          if (savedPassword) {
-            setDbPassword(savedPassword);
-          }
+          setProjectUrl((prev) => prev || data.config.projectUrl);
         }
       })
       .catch(() => {})
@@ -86,8 +131,15 @@ const AnalyticsPage: React.FC = () => {
 
   const fetchAnalytics = async (customDays?: number) => {
     const daysToFetch = customDays ?? days;
-    if (!projectUrl || !dbPassword) {
-      setError('Please enter your Supabase URL and database password');
+    const token = adminToken.trim();
+
+    if (!projectUrl) {
+      setError('Supabase URL missing: enable analytics in Settings first');
+      return;
+    }
+
+    if (!token && !dbPassword) {
+      setError('Please enter your analytics admin token');
       return;
     }
 
@@ -95,18 +147,49 @@ const AnalyticsPage: React.FC = () => {
     setError(null);
 
     try {
+      // Preferred path: the admin Edge Function (see ANALYTICS.md). It works in
+      // any build, because the token is verified server-side.
+      if (token) {
+        const endpoint = new URL(
+          `${projectUrl.replace(/\/+$/, '')}/functions/v1/openbento-analytics-admin`
+        );
+        if (siteId) endpoint.searchParams.set('siteId', siteId);
+        endpoint.searchParams.set('days', String(daysToFetch));
+        endpoint.searchParams.set('includeEvents', '1');
+
+        const res = await fetch(endpoint.toString(), {
+          headers: { 'x-openbento-admin-token': token },
+        });
+        const data = await res.json().catch(() => ({}));
+
+        if (!res.ok || !data?.ok) {
+          throw new Error(
+            data?.error ||
+              (res.status === 401
+                ? 'Invalid admin token'
+                : `Analytics request failed (HTTP ${res.status})`)
+          );
+        }
+
+        setEvents(data.events || []);
+        setIsConfigured(true);
+        return;
+      }
+
+      // Legacy path: only the Vite dev server can query Postgres directly with
+      // the database password, so this branch cannot run in a green build.
       const res = await fetch('/__openbento/analytics/fetch', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ projectUrl, dbPassword, days: daysToFetch }),
       });
 
-      const data = await res.json();
-      if (data.ok) {
+      const data = await res.json().catch(() => ({}));
+      if (data?.ok) {
         setEvents(data.events || []);
         setIsConfigured(true);
       } else {
-        setError(data.error || 'Failed to fetch analytics');
+        setError(data?.error || 'Failed to fetch analytics');
       }
     } catch (e) {
       setError('Network error: ' + (e as Error).message);
@@ -115,16 +198,18 @@ const AnalyticsPage: React.FC = () => {
     }
   };
 
+  const hasCredentials = !!adminToken.trim() || (import.meta.env.DEV && !!dbPassword);
+
   // Auto-fetch when config is ready
   useEffect(() => {
-    if (!initialLoading && projectUrl && dbPassword && !isConfigured) {
+    if (!initialLoading && projectUrl && hasCredentials && !isConfigured) {
       fetchAnalytics();
     }
-  }, [initialLoading, projectUrl, dbPassword]);
+  }, [initialLoading, projectUrl, hasCredentials]);
 
   // Auto-refresh when days change (if already configured)
   useEffect(() => {
-    if (isConfigured && projectUrl && dbPassword) {
+    if (isConfigured && projectUrl && hasCredentials) {
       fetchAnalytics(days);
     }
   }, [days]);
@@ -275,7 +360,7 @@ const AnalyticsPage: React.FC = () => {
       <div className="min-h-screen bg-gray-50 p-8">
         <div className="max-w-lg mx-auto">
           <a
-            href="/"
+            href={appHref('.')}
             className="inline-flex items-center gap-2 text-gray-500 hover:text-gray-900 mb-8"
           >
             <ArrowLeft size={20} />
@@ -290,7 +375,7 @@ const AnalyticsPage: React.FC = () => {
               <div>
                 <h1 className="text-2xl font-bold text-gray-900">Analytics Dashboard</h1>
                 <p className="text-gray-500">
-                  {projectUrl ? 'Enter your database password' : 'Enter your credentials'}
+                  {projectUrl ? 'Enter your admin token' : 'Enter your credentials'}
                 </p>
               </div>
             </div>
@@ -319,21 +404,39 @@ const AnalyticsPage: React.FC = () => {
               )}
 
               <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">
-                  Database Password
-                </label>
+                <label className="block text-sm font-medium text-gray-700 mb-1">Admin token</label>
                 <input
                   type="password"
-                  value={dbPassword}
-                  onChange={(e) => setDbPassword(e.target.value)}
-                  placeholder="Your Supabase DB password"
+                  value={adminToken}
+                  onChange={(e) => setAdminToken(e.target.value)}
+                  placeholder="OPENBENTO_ANALYTICS_ADMIN_TOKEN"
                   className="w-full px-4 py-3 border border-gray-200 rounded-xl focus:ring-2 focus:ring-violet-500 focus:border-transparent"
                   autoFocus={!!projectUrl}
                 />
                 <p className="text-xs text-gray-400 mt-1">
-                  Stored in session only (cleared when browser closes)
+                  Secret of the analytics Edge Function. Stored in this browser session only.
                 </p>
               </div>
+
+              {/* The database password path only exists in the Vite dev server */}
+              {import.meta.env.DEV && (
+                <div>
+                  <label className="block text-sm font-medium text-gray-700 mb-1">
+                    Database Password (dev only)
+                  </label>
+                  <input
+                    type="password"
+                    value={dbPassword}
+                    onChange={(e) => setDbPassword(e.target.value)}
+                    placeholder="Your Supabase DB password"
+                    className="w-full px-4 py-3 border border-gray-200 rounded-xl focus:ring-2 focus:ring-violet-500 focus:border-transparent"
+                  />
+                  <p className="text-xs text-gray-400 mt-1">
+                    Only used by <span className="font-mono">npm run dev</span>, which queries
+                    Postgres directly. Stored in session only.
+                  </p>
+                </div>
+              )}
 
               {error && (
                 <div className="p-4 bg-red-50 border border-red-200 rounded-xl text-red-600 text-sm">
@@ -343,7 +446,7 @@ const AnalyticsPage: React.FC = () => {
 
               <button
                 onClick={() => fetchAnalytics()}
-                disabled={loading || !dbPassword}
+                disabled={loading || !hasCredentials}
                 className="w-full py-3 bg-violet-600 text-white rounded-xl font-semibold hover:bg-violet-700 transition-colors disabled:opacity-50 flex items-center justify-center gap-2"
               >
                 {loading ? (
@@ -381,7 +484,10 @@ const AnalyticsPage: React.FC = () => {
         <div className="max-w-7xl mx-auto px-4 sm:px-6 py-4">
           <div className="flex items-center justify-between gap-4">
             <div className="flex items-center gap-3 min-w-0">
-              <a href="/" className="p-2 hover:bg-gray-100 rounded-lg transition-colors shrink-0">
+              <a
+                href={appHref('.')}
+                className="p-2 hover:bg-gray-100 rounded-lg transition-colors shrink-0"
+              >
                 <ArrowLeft size={20} className="text-gray-600" />
               </a>
               <div className="min-w-0">
@@ -613,7 +719,7 @@ const AnalyticsPage: React.FC = () => {
                 return (
                   <div
                     key={day}
-                    className="flex-1 bg-violet-500 rounded-t-lg hover:bg-violet-600 transition-colors cursor-pointer group relative"
+                    className="flex-1 max-w-12 min-w-2 bg-violet-500 rounded-t-lg hover:bg-violet-600 transition-colors cursor-pointer group relative"
                     style={{ height: `${Math.max(height, 2)}%` }}
                     title={`${day}: ${count} views`}
                   >
