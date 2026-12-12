@@ -60,17 +60,27 @@ Deno.serve(async (req) => {
 
   let siteId: string | null = null;
   let days: number | null = null;
+  // The builder dashboard renders per-event details (visitor, duration,
+  // scroll depth), so it asks for the raw rows on top of the aggregates.
+  let includeEvents = false;
 
   const url = new URL(req.url);
   siteId = clampText(url.searchParams.get('siteId'), 128);
   const daysParam = url.searchParams.get('days');
   if (daysParam) days = clampInt(Number(daysParam), 1, 365);
+  const includeEventsParam = url.searchParams.get('includeEvents');
+  includeEvents = includeEventsParam === '1' || includeEventsParam === 'true';
 
   if (req.method === 'POST') {
     try {
-      const payload = (await req.json()) as { siteId?: string; days?: number };
+      const payload = (await req.json()) as {
+        siteId?: string;
+        days?: number;
+        includeEvents?: boolean;
+      };
       siteId = clampText(payload.siteId ?? siteId, 128);
       days = clampInt(payload.days ?? days, 1, 365) ?? days;
+      if (typeof payload.includeEvents === 'boolean') includeEvents = payload.includeEvents;
     } catch {
       // ignore body parse errors (query params still work)
     }
@@ -84,7 +94,7 @@ Deno.serve(async (req) => {
 
   const { data, error } = await supabase
     .from('openbento_analytics_events')
-    .select('created_at,event_type,block_id,destination_url,referrer')
+    .select(includeEvents ? '*' : 'created_at,event_type,block_id,destination_url,referrer')
     .eq('site_id', siteId)
     .gte('created_at', since)
     .order('created_at', { ascending: false })
@@ -146,5 +156,6 @@ Deno.serve(async (req) => {
     topDestinations,
     topReferrers,
     sampled: events.length >= 10_000,
+    ...(includeEvents ? { events } : {}),
   });
 });
